@@ -352,6 +352,200 @@ describe('supports http with nodejs', function () {
     });
   });
 
+  it('should remove proxy authorization when redirect switches from authenticated HTTP proxy to direct HTTPS', function (done) {
+    var proxyAuth = 'Basic ' + Buffer.from('user:pass', 'utf8').toString('base64');
+    var proxyRequestAuth;
+
+    proxy = http.createServer(function (request, response) {
+      proxyRequestAuth = request.headers['proxy-authorization'];
+      response.setHeader('Location', 'https://localhost:1/');
+      response.statusCode = 302;
+      response.end();
+    }).listen(4000, function () {
+      process.env.HTTP_PROXY = 'http://user:pass@localhost:4000/';
+
+      axios.get('http://example.com/', {
+        headers: {
+          'proxy-authorization': 'Basic stale'
+        },
+        maxRedirects: 1,
+        beforeRedirect: function (options) {
+          assert.equal(proxyRequestAuth, proxyAuth);
+          assert.equal(options.headers['Proxy-Authorization'], undefined);
+          assert.equal(options.headers['proxy-authorization'], undefined);
+          throw new Error('stop before direct redirect');
+        }
+      }).then(function () {
+        done(new Error('request should not succeed'));
+      }).catch(function (error) {
+        assert.equal(error.message, 'Redirected request failed: stop before direct redirect');
+        done();
+      }).catch(done);
+    });
+  });
+
+  it('should remove proxy authorization when redirected target is excluded by no_proxy', function (done) {
+    proxy = http.createServer(function (request, response) {
+      response.setHeader('Location', 'http://localhost:1/');
+      response.statusCode = 302;
+      response.end();
+    }).listen(4000, function () {
+      process.env.HTTP_PROXY = 'http://user:pass@localhost:4000/';
+      process.env.NO_PROXY = 'localhost';
+
+      axios.get('http://example.com/', {
+        maxRedirects: 1,
+        beforeRedirect: function (options) {
+          assert.equal(options.headers['Proxy-Authorization'], undefined);
+          assert.equal(options.headers['proxy-authorization'], undefined);
+          throw new Error('stop before no_proxy redirect');
+        }
+      }).then(function () {
+        done(new Error('request should not succeed'));
+      }).catch(function (error) {
+        assert.equal(error.message, 'Redirected request failed: stop before no_proxy redirect');
+        done();
+      }).catch(done);
+    });
+  });
+
+  it('should not leak proxy authorization when an authenticated HTTP proxy redirects to the same host over HTTPS', function (done) {
+    var proxyAuth = 'Basic ' + Buffer.from('user:pass', 'utf8').toString('base64');
+    var proxyRequestAuth;
+    var redirectHeaders;
+
+    proxy = http.createServer(function (request, response) {
+      proxyRequestAuth = request.headers['proxy-authorization'];
+      // Same host, upgraded scheme: the redirect layer keeps confidential headers for this shape.
+      response.setHeader('Location', 'https://example.com/final');
+      response.statusCode = 302;
+      response.end();
+    }).listen(4000, function () {
+      process.env.HTTP_PROXY = 'http://user:pass@localhost:4000/';
+
+      axios.get('http://example.com/start', {
+        maxRedirects: 1,
+        beforeRedirect: function (options) {
+          redirectHeaders = Object.keys(options.headers).filter(function (name) {
+            return name.toLowerCase() === 'proxy-authorization';
+          });
+          throw new Error('stop before same-host https redirect');
+        }
+      }).then(function () {
+        done(new Error('request should not succeed'));
+      }).catch(function (error) {
+        assert.equal(error.message, 'Redirected request failed: stop before same-host https redirect');
+        assert.equal(proxyRequestAuth, proxyAuth, 'initial request should authenticate to the proxy');
+        assert.deepEqual(redirectHeaders, [], 'redirected direct request must not carry Proxy-Authorization');
+        done();
+      }).catch(done);
+    });
+  });
+
+  it('should not leak proxy authorization when redirected to a subdomain excluded by no_proxy', function (done) {
+    var proxyAuth = 'Basic ' + Buffer.from('user:pass', 'utf8').toString('base64');
+    var proxyRequestAuth;
+    var redirectHeaders;
+
+    proxy = http.createServer(function (request, response) {
+      proxyRequestAuth = request.headers['proxy-authorization'];
+      // Subdomain of the current host: the redirect layer keeps confidential headers for this shape.
+      response.setHeader('Location', 'http://direct.example.com/final');
+      response.statusCode = 302;
+      response.end();
+    }).listen(4000, function () {
+      process.env.HTTP_PROXY = 'http://user:pass@localhost:4000/';
+      process.env.NO_PROXY = 'direct.example.com';
+
+      axios.get('http://example.com/start', {
+        maxRedirects: 1,
+        beforeRedirect: function (options) {
+          redirectHeaders = Object.keys(options.headers).filter(function (name) {
+            return name.toLowerCase() === 'proxy-authorization';
+          });
+          throw new Error('stop before no_proxy subdomain redirect');
+        }
+      }).then(function () {
+        done(new Error('request should not succeed'));
+      }).catch(function (error) {
+        assert.equal(error.message, 'Redirected request failed: stop before no_proxy subdomain redirect');
+        assert.equal(proxyRequestAuth, proxyAuth, 'initial request should authenticate to the proxy');
+        assert.deepEqual(redirectHeaders, [], 'redirected direct request must not carry Proxy-Authorization');
+        done();
+      }).catch(done);
+    });
+  });
+
+  it('should remove proxy authorization case-insensitively when no proxy applies', function (done) {
+    server = http.createServer(function (req, res) {
+      assert.equal(req.headers['proxy-authorization'], undefined);
+      res.end('ok');
+    }).listen(4444, function () {
+      process.env.HTTP_PROXY = 'http://localhost:4000/';
+      process.env.NO_PROXY = 'localhost';
+
+      axios.get('http://localhost:4444/', {
+        headers: {
+          'pRoXy-AuThOrIzAtIoN': 'Basic stale'
+        }
+      }).then(function (res) {
+        assert.equal(res.data, 'ok');
+        done();
+      }).catch(done);
+    });
+  });
+
+  it('should keep proxy authorization when redirected request still uses authenticated proxy', function (done) {
+    var requestCount = 0;
+    var proxyAuth = 'Basic ' + Buffer.from('user:pass', 'utf8').toString('base64');
+
+    server = http.createServer(function (req, res) {
+      requestCount += 1;
+      if (requestCount === 1) {
+        res.setHeader('Location', 'http://localhost:4444/final');
+        res.statusCode = 302;
+      }
+      res.end('ok');
+    }).listen(4444, function () {
+      var proxyUseCount = 0;
+
+      proxy = http.createServer(function (request, response) {
+        proxyUseCount += 1;
+        assert.equal(request.headers['proxy-authorization'], proxyAuth);
+
+        var parsed = url.parse(request.url);
+        var opts = {
+          host: parsed.hostname,
+          port: parsed.port,
+          path: parsed.path
+        };
+
+        http.get(opts, function (res) {
+          response.writeHead(res.statusCode, res.headers);
+          res.on('data', function (data) {
+            response.write(data);
+          });
+          res.on('end', function () {
+            response.end();
+          });
+        });
+      }).listen(4000, function () {
+        axios.get('http://localhost:4444/', {
+          proxy: {
+            host: 'localhost',
+            port: 4000,
+            auth: 'user:pass'
+          },
+          maxRedirects: 1
+        }).then(function (res) {
+          assert.equal(res.data, 'ok');
+          assert.equal(proxyUseCount, 2);
+          done();
+        }).catch(done);
+      });
+    });
+  });
+
   it('should preserve the HTTP verb on redirect', function (done) {
     server = http.createServer(function (req, res) {
       if (req.method.toLowerCase() !== "head") {
