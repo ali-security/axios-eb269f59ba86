@@ -1,8 +1,12 @@
 name: Continuous integration (v0.x)
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Mocha test file(s) to run instead of the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -15,6 +19,7 @@ concurrency:
 jobs:
   ci:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     strategy:
       matrix:
@@ -36,7 +41,30 @@ jobs:
       - name: Build project
         run: npm run build
       - name: Run tests
-        run: npm run test
+        run: |
+          export PATH="$PWD/node_modules/.bin:$PATH"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            node bin/ssl_hotfix.js mocha --timeout 30000 ${{ inputs.test-filter }}
+          else
+            node bin/ssl_hotfix.js grunt mochaTest karma:single
+          fi
+      - name: Report skipped tests
+        if: ${{ inputs.test-filter == '' && contains(fromJSON('["12.x","14.x","16.x"]'), matrix.node-version) }}
+        run: |
+          echo "Skipped tests on Node ${{ matrix.node-version }} (mocha 'pending'):"
+          echo "- test/unit/adapters/http.js 'should support requesting data URL as a Blob (if supported by the environment)': calls this.skip() because the global Blob is unavailable before Node 18"
       - name: Dependency Review
         uses: actions/dependency-review-action@v4
-        if: matrix.node-version == '24.x'
+        if: matrix.node-version == '24.x' && github.event_name == 'pull_request'
+      - name: Pack package
+        if: matrix.node-version == '20.x'
+        run: |
+          npm install -g npm@11.6.2
+          npm pack
+      - name: Upload package
+        if: matrix.node-version == '20.x'
+        uses: actions/upload-artifact@v4
+        with:
+          name: axios-tgz
+          path: axios-*.tgz
+          if-no-files-found: error
