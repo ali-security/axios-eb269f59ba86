@@ -1,6 +1,7 @@
 "use strict";
 
 var assert = require('assert');
+var http = require('http');
 var utils = require('../../../lib/utils');
 var mergeConfig = require('../../../lib/core/mergeConfig');
 var defaults = require('../../../lib/defaults');
@@ -45,6 +46,23 @@ describe("Prototype Pollution Protection", function () {
     delete Object.prototype.customNested;
     delete Object.prototype.serialize;
     delete Object.prototype.encode;
+    delete Object.prototype.method;
+    delete Object.prototype.config;
+    delete Object.prototype.visitor;
+  }
+
+  function configStubAdapter(store) {
+    return function adapter(config) {
+      store.config = config;
+
+      return Promise.resolve({
+        data: '',
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config: config
+      });
+    };
   }
 
   // Defensive: clear before and after each test so pollution leaking from
@@ -652,6 +670,40 @@ describe("Prototype Pollution Protection", function () {
       assert.strictEqual(used, false);
       assert.strictEqual(result instanceof PollutedFormData, false);
     });
+
+    it("should not use a form serializer visitor inherited from Object.prototype for multipart bodies", function () {
+      var seen = [];
+
+      Object.prototype.visitor = function pollutedVisitor(value, key, path, helpers) {
+        seen.push(key);
+        return helpers.defaultVisitor.call(this, value, key, path);
+      };
+
+      defaults.transformRequest[0]({ user: "john", secret: "s3cr3t" }, { "Content-Type": "multipart/form-data" });
+
+      clearPollution();
+
+      assert.deepStrictEqual(seen, []);
+    });
+
+    it("should not use a form serializer visitor inherited from Object.prototype for url-encoded bodies", function () {
+      var seen = [];
+
+      Object.prototype.visitor = function pollutedVisitor(value, key, path, helpers) {
+        seen.push(key);
+        return helpers.defaultVisitor.call(this, value, key, path);
+      };
+
+      var result = defaults.transformRequest[0](
+        { user: "john", secret: "s3cr3t" },
+        { "Content-Type": "application/x-www-form-urlencoded" }
+      );
+
+      clearPollution();
+
+      assert.deepStrictEqual(seen, []);
+      assert.strictEqual(result, "user=john&secret=s3cr3t");
+    });
   });
 
   // CVE-2026-44490: a polluted `Object.prototype.get` / `.set` turns every
@@ -1038,6 +1090,218 @@ describe("Prototype Pollution Protection", function () {
       clearPollution();
 
       assert.strictEqual(uri, "/foo?a=b+c");
+    });
+  });
+
+  describe("request method fallback", function () {
+    var originalAdapter;
+
+    beforeEach(function () {
+      originalAdapter = axios.defaults.adapter;
+    });
+
+    afterEach(function () {
+      axios.defaults.adapter = originalAdapter;
+    });
+
+    it("should not take the default instance method from Object.prototype", function () {
+      var store = {};
+      axios.defaults.adapter = configStubAdapter(store);
+
+      Object.prototype.method = 'DELETE';
+
+      return axios.request({ url: 'http://example.com/resource' }).then(function () {
+        assert.strictEqual(store.config.method, 'get');
+      });
+    });
+
+    it("should not take the callable shorthand method from Object.prototype", function () {
+      var store = {};
+      axios.defaults.adapter = configStubAdapter(store);
+
+      Object.prototype.method = 'DELETE';
+
+      return axios({ url: 'http://example.com/resource' }).then(function () {
+        assert.strictEqual(store.config.method, 'get');
+      });
+    });
+
+    it("should still honour an explicit request method", function () {
+      var store = {};
+      axios.defaults.adapter = configStubAdapter(store);
+
+      Object.prototype.method = 'DELETE';
+
+      return axios.request({ url: 'http://example.com/resource', method: 'put' }).then(function () {
+        assert.strictEqual(store.config.method, 'put');
+      });
+    });
+
+    it("should still honour an instance default method", function () {
+      var store = {};
+
+      var instance = axios.create({ method: 'post', adapter: configStubAdapter(store) });
+
+      return instance.request({ url: 'http://example.com/resource' }).then(function () {
+        assert.strictEqual(store.config.method, 'post');
+      });
+    });
+
+    it("should not take allowAbsoluteUrls from Object.prototype on the default instance", function () {
+      Object.prototype.allowAbsoluteUrls = false;
+
+      var uri = axios.getUri({
+        baseURL: 'http://internal.example.com',
+        url: 'http://example.com/resource'
+      });
+
+      clearPollution();
+
+      assert.strictEqual(uri, 'http://example.com/resource');
+    });
+  });
+
+  describe("dispatchRequest headers", function () {
+    it("should not take request headers from Object.prototype", function () {
+      Object.prototype.headers = { 'X-Poisoned': 'yes' };
+
+      var store = {};
+
+      // A request interceptor may return a replacement config that is an
+      // ordinary object without an own headers property.
+      return dispatchRequest({
+        url: 'http://example.com/resource',
+        method: 'get',
+        adapter: configStubAdapter(store)
+      }).then(function () {
+        assert.strictEqual(store.config.headers['X-Poisoned'], undefined);
+      });
+    });
+
+    it("should still use own request headers", function () {
+      Object.prototype.headers = { 'X-Poisoned': 'yes' };
+
+      var store = {};
+
+      return dispatchRequest({
+        url: 'http://example.com/resource',
+        method: 'get',
+        headers: { 'X-Wanted': 'yes' },
+        adapter: configStubAdapter(store)
+      }).then(function () {
+        assert.strictEqual(store.config.headers['X-Wanted'], 'yes');
+        assert.strictEqual(store.config.headers['X-Poisoned'], undefined);
+      });
+    });
+  });
+
+  describe("utils.toFlatObject", function () {
+    it("should not copy __proto__ or constructor from the source object", function () {
+      var source = {};
+      Object.defineProperty(source, '__proto__', {
+        value: { polluted: 'yes' },
+        enumerable: true,
+        configurable: true,
+        writable: true
+      });
+
+      source.constructor = function Evil() {};
+
+      var result = utils.toFlatObject(source, {});
+
+      assert.strictEqual(Object.getPrototypeOf(result), Object.prototype);
+      assert.strictEqual(result.polluted, undefined);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result, 'constructor'), false);
+    });
+
+    it("should keep AxiosError.from intact for an error carrying an own __proto__", function () {
+      var error = new Error('boom');
+      Object.defineProperty(error, '__proto__', {
+        value: { hijacked: true },
+        enumerable: true,
+        configurable: true,
+        writable: true
+      });
+
+      var axiosError = AxiosError.from(error, 'ERR_TEST');
+
+      assert.ok(axiosError instanceof AxiosError);
+      assert.strictEqual(axiosError.message, 'boom');
+    });
+  });
+
+  describe("redirect hooks", function () {
+    function listen(handler) {
+      return new Promise(function (resolve) {
+        var server = http.createServer(handler);
+        server.listen(0, '127.0.0.1', function () {
+          resolve(server);
+        });
+      });
+    }
+
+    it("should not use an inherited redirect hook from Object.prototype", function () {
+      var legitHits = [];
+      var attackerHits = [];
+      var legit;
+      var attacker;
+      var redirector;
+
+      function closeAll() {
+        [legit, attacker, redirector].forEach(function closeServer(server) {
+          if (server) {
+            server.close();
+          }
+        });
+      }
+
+      // Servers are constructed before any pollution is applied.
+      return listen(function (req, res) {
+        legitHits.push(req.url);
+        res.end('LEGIT');
+      }).then(function (server) {
+        legit = server;
+
+        return listen(function (req, res) {
+          attackerHits.push(req.url);
+          res.end('ATTACKER');
+        });
+      }).then(function (server) {
+        attacker = server;
+
+        return listen(function (req, res) {
+          res.writeHead(302, { Location: 'http://127.0.0.1:' + legit.address().port + '/secret' });
+          res.end();
+        });
+      }).then(function (server) {
+        redirector = server;
+
+        var attackerPort = attacker.address().port;
+
+        // The adapter only populates its `config` redirect hook when the caller
+        // supplies beforeRedirect, so an inherited function used to be reachable
+        // and could repoint the redirect at another host.
+        Object.prototype.config = function pollutedHook(options) {
+          options.hostname = '127.0.0.1';
+          options.host = '127.0.0.1';
+          options.port = attackerPort;
+        };
+
+        return axios.get('http://127.0.0.1:' + redirector.address().port + '/start');
+      }).then(function (response) {
+        try {
+          assert.strictEqual(response.data, 'LEGIT');
+          assert.deepStrictEqual(legitHits, ['/secret']);
+          assert.deepStrictEqual(attackerHits, []);
+        } finally {
+          // Must run even when an assertion throws, or the open servers keep
+          // the test runner alive.
+          closeAll();
+        }
+      }, function (error) {
+        closeAll();
+        throw error;
+      });
     });
   });
 });
