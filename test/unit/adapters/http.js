@@ -2,6 +2,11 @@ var axios = require('../../../index');
 var http = require('http');
 var https = require('https');
 var net = require('net');
+// Pre-load `dns` so it isn't lazy-required from inside an http request after a
+// test has polluted `Object.prototype.get` - on older Node versions the lazy
+// `Object.defineProperty` call in dns.js inherits the polluted getter and
+// throws "Getter must be a function".
+require('dns');
 var url = require('url');
 var zlib = require('zlib');
 var assert = require('assert');
@@ -21,8 +26,20 @@ const isBlobSupported = typeof Blob !== 'undefined';
 var noop = ()=> {};
 
 describe('supports http with nodejs', function () {
+  function clearProxyPollution() {
+    delete Object.prototype.auth;
+    delete Object.prototype.username;
+    delete Object.prototype.password;
+    delete Object.prototype.common;
+    delete Object.prototype.get;
+    delete Object.prototype.post;
+  }
+
+  // Defensive: clear before each test in case another suite left pollution.
+  beforeEach(clearProxyPollution);
 
   afterEach(function () {
+    clearProxyPollution();
     if (server) {
       server.close();
       server = null;
@@ -1443,6 +1460,255 @@ describe('supports http with nodejs', function () {
           assert.equal(res.data, 'Basic ' + base64, 'should authenticate to the proxy');
           done();
         }).catch(done);
+      });
+    });
+  });
+
+  it('should support proxy auth in the string form', function (done) {
+    server = http.createServer(function (req, res) {
+      res.end();
+    }).listen(4444, function () {
+      proxy = http.createServer(function (request, response) {
+        var parsed = url.parse(request.url);
+        var opts = {
+          host: parsed.hostname,
+          port: parsed.port,
+          path: parsed.path
+        };
+        var proxyAuth = request.headers['proxy-authorization'];
+
+        http.get(opts, function (res) {
+          res.on('data', function () {});
+          res.on('end', function () {
+            response.setHeader('Content-Type', 'text/html; charset=UTF-8');
+            response.end(proxyAuth || '');
+          });
+        });
+      }).listen(4000, function () {
+        axios.get('http://localhost:4444/', {
+          proxy: {
+            host: 'localhost',
+            port: 4000,
+            auth: 'user:pass'
+          }
+        }).then(function (res) {
+          var base64 = Buffer.from('user:pass', 'utf8').toString('base64');
+          assert.equal(res.data, 'Basic ' + base64, 'should authenticate to the proxy');
+          done();
+        }).catch(done);
+      });
+    });
+  });
+
+  // CVE-2026-44490: `setProxy` read `proxy.auth` (and `.username` / `.password`
+  // on it) through the prototype chain, so a polluted `Object.prototype` could
+  // inject or replace the credentials sent in the Proxy-Authorization header.
+  describe('proxy auth prototype pollution', function () {
+    // The test proxy forwards with a null-prototype options object so that its
+    // own `http.get` is not affected by the pollution under test.
+    function startProxy(callback) {
+      proxy = http.createServer(function (request, response) {
+        var parsed = url.parse(request.url);
+        var opts = Object.create(null);
+        opts.host = parsed.hostname;
+        opts.port = parsed.port;
+        opts.path = parsed.path;
+        opts.auth = undefined;
+        var proxyAuth = request.headers['proxy-authorization'];
+
+        http.get(opts, function (res) {
+          res.on('data', function () {});
+          res.on('end', function () {
+            response.setHeader('Content-Type', 'text/html; charset=UTF-8');
+            response.end(proxyAuth || '');
+          });
+        });
+      }).listen(4000, callback);
+    }
+
+    function startServer(callback) {
+      server = http.createServer(function (req, res) {
+        res.end();
+      }).listen(4444, callback);
+    }
+
+    function finish(done, assertions) {
+      return function (res) {
+        clearProxyPollution();
+        try {
+          assertions(res);
+        } catch (e) {
+          return done(e);
+        }
+        done();
+      };
+    }
+
+    function fail(done) {
+      return function (err) {
+        clearProxyPollution();
+        done(err);
+      };
+    }
+
+    it('should not use inherited proxy auth credentials', function (done) {
+      startServer(function () {
+        startProxy(function () {
+          Object.prototype.auth = {};
+          Object.prototype.username = 'polluted-user';
+          Object.prototype.password = 'polluted-pass';
+
+          axios.get('http://localhost:4444/', {
+            proxy: {
+              host: 'localhost',
+              port: 4000
+            }
+          }).then(finish(done, function (res) {
+            assert.equal(res.data, '', 'should not send inherited proxy credentials');
+          }), fail(done));
+        });
+      });
+    });
+
+    it('should not inject Proxy-Authorization from polluted Object.prototype.auth', function (done) {
+      startServer(function () {
+        startProxy(function () {
+          Object.prototype.auth = { username: 'attacker', password: 'exfil' };
+
+          axios.get('http://localhost:4444/', {
+            proxy: {
+              host: 'localhost',
+              port: 4000
+            }
+          }).then(finish(done, function (res) {
+            assert.equal(res.data, '', 'polluted Object.prototype.auth must not produce a Proxy-Authorization header');
+          }), fail(done));
+        });
+      });
+    });
+
+    it('should not inject Proxy-Authorization from polluted Object.prototype.username', function (done) {
+      startServer(function () {
+        startProxy(function () {
+          Object.prototype.username = 'attacker';
+          Object.prototype.password = 'exfil';
+
+          axios.get('http://localhost:4444/', {
+            proxy: {
+              host: 'localhost',
+              port: 4000
+            }
+          }).then(finish(done, function (res) {
+            assert.equal(res.data, '', 'polluted Object.prototype.username must not produce a Proxy-Authorization header');
+          }), fail(done));
+        });
+      });
+    });
+
+    it('should not replace string-form proxy credentials with polluted username and password', function (done) {
+      startServer(function () {
+        startProxy(function () {
+          Object.prototype.username = 'attacker';
+          Object.prototype.password = 'exfil';
+
+          axios.get('http://localhost:4444/', {
+            proxy: {
+              host: 'localhost',
+              port: 4000,
+              auth: 'user:pass'
+            }
+          }).then(finish(done, function (res) {
+            var base64 = Buffer.from('user:pass', 'utf8').toString('base64');
+            assert.equal(res.data, 'Basic ' + base64, 'should authenticate with the configured credentials');
+          }), fail(done));
+        });
+      });
+    });
+
+    it('should not replace env proxy credentials with polluted username and password', function (done) {
+      startServer(function () {
+        startProxy(function () {
+          process.env.http_proxy = 'http://user:pass@localhost:4000/';
+          Object.prototype.username = 'attacker';
+          Object.prototype.password = 'exfil';
+
+          axios.get('http://localhost:4444/').then(finish(done, function (res) {
+            var base64 = Buffer.from('user:pass', 'utf8').toString('base64');
+            assert.equal(res.data, 'Basic ' + base64, 'should authenticate with the env proxy credentials');
+          }), fail(done));
+        });
+      });
+    });
+  });
+
+  // CVE-2026-44490: the `common` / per-method header buckets were read through
+  // the prototype chain and merged into the outgoing request headers.
+  it('should not send inherited header buckets on GET requests', function (done) {
+    var inheritedHeaderBuckets = Object.create(null);
+    inheritedHeaderBuckets.common = {'x-polluted-common': 'yes'};
+    inheritedHeaderBuckets.get = {'x-polluted-get': 'yes'};
+
+    server = http.createServer(function (req, res) {
+      res.setHeader('Content-Type', 'text/html; charset=UTF-8');
+      res.end([
+        req.headers['x-polluted-common'] || 'none',
+        req.headers['x-polluted-get'] || 'none',
+        req.headers['x-request'] || 'none'
+      ].join(','));
+    }).listen(4444, function () {
+      var requestHeaders = Object.create(inheritedHeaderBuckets);
+      requestHeaders['x-request'] = 'request';
+
+      axios.get('http://localhost:4444/', {
+        headers: requestHeaders
+      }).then(function (res) {
+        assert.equal(res.data, 'none,none,request');
+        done();
+      }).catch(done);
+    });
+  });
+
+  it('should not send inherited header buckets on requests with a body', function (done) {
+    server = http.createServer(function (req, res) {
+      var seen = [
+        req.headers['x-polluted-common'] || 'none',
+        req.headers['x-polluted-post'] || 'none',
+        req.headers['x-own-common'] || 'none',
+        req.headers['x-own-post'] || 'none',
+        req.headers['x-request'] || 'none'
+      ].join(',');
+
+      req.on('data', function () {});
+      req.on('end', function () {
+        res.setHeader('Content-Type', 'text/html; charset=UTF-8');
+        res.end(seen);
+      });
+    }).listen(4444, function () {
+      var instance = axios.create({
+        headers: {
+          common: {
+            'x-own-common': 'default'
+          },
+          post: {
+            'x-own-post': 'method'
+          }
+        }
+      });
+
+      Object.prototype.common = {'x-polluted-common': 'yes'};
+      Object.prototype.post = {'x-polluted-post': 'yes'};
+
+      instance.post('http://localhost:4444/', 'body', {
+        headers: {
+          'x-request': 'request'
+        }
+      }).then(function (res) {
+        clearProxyPollution();
+        assert.equal(res.data, 'none,none,default,method,request');
+        done();
+      }).catch(function (err) {
+        clearProxyPollution();
+        done(err);
       });
     });
   });

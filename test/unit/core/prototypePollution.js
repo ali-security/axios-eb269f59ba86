@@ -5,9 +5,12 @@ var utils = require('../../../lib/utils');
 var mergeConfig = require('../../../lib/core/mergeConfig');
 var defaults = require('../../../lib/defaults');
 var validator = require('../../../lib/helpers/validator');
+var dispatchRequest = require('../../../lib/core/dispatchRequest');
+var AxiosError = require('../../../lib/core/AxiosError');
+var axios = require('../../../index');
 
 describe("Prototype Pollution Protection", function () {
-  afterEach(function () {
+  function clearPollution() {
     // Clean up any pollution that might have occurred
     delete Object.prototype.polluted;
     delete Object.prototype.transport;
@@ -35,7 +38,17 @@ describe("Prototype Pollution Protection", function () {
     delete Object.prototype.params;
     delete Object.prototype.paramsSerializer;
     delete Object.prototype.timeout;
-  });
+    delete Object.prototype.common;
+    delete Object.prototype.get;
+    delete Object.prototype.set;
+    delete Object.prototype.post;
+    delete Object.prototype.customNested;
+  }
+
+  // Defensive: clear before and after each test so pollution leaking from
+  // another suite (or a failed assertion) cannot affect the next test.
+  beforeEach(clearPollution);
+  afterEach(clearPollution);
 
   describe("utils.merge", function () {
     it("should filter __proto__ key at top level", function () {
@@ -46,7 +59,7 @@ describe("Prototype Pollution Protection", function () {
 
       assert.strictEqual(Object.prototype.polluted, undefined);
       assert.strictEqual(result.safe, "value");
-      assert.strictEqual(result.hasOwnProperty("__proto__"), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result, "__proto__"), false);
     });
 
     it("should filter constructor key at top level", function () {
@@ -56,7 +69,7 @@ describe("Prototype Pollution Protection", function () {
       );
 
       assert.strictEqual(result.safe, "value");
-      assert.strictEqual(result.hasOwnProperty("constructor"), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result, "constructor"), false);
     });
 
     it("should filter prototype key at top level", function () {
@@ -66,7 +79,7 @@ describe("Prototype Pollution Protection", function () {
       );
 
       assert.strictEqual(result.safe, "value");
-      assert.strictEqual(result.hasOwnProperty("prototype"), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result, "prototype"), false);
     });
 
     it("should filter __proto__ key in nested objects", function () {
@@ -82,7 +95,7 @@ describe("Prototype Pollution Protection", function () {
 
       assert.strictEqual(Object.prototype.polluted, undefined);
       assert.strictEqual(result.headers["Content-Type"], "application/json");
-      assert.strictEqual(result.headers.hasOwnProperty("__proto__"), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result.headers, "__proto__"), false);
     });
 
     it("should filter constructor key in nested objects", function () {
@@ -98,7 +111,7 @@ describe("Prototype Pollution Protection", function () {
 
       assert.strictEqual(Object.prototype.polluted, undefined);
       assert.strictEqual(result.headers["Content-Type"], "application/json");
-      assert.strictEqual(result.headers.hasOwnProperty("constructor"), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result.headers, "constructor"), false);
     });
 
     it("should filter prototype key in nested objects", function () {
@@ -113,7 +126,7 @@ describe("Prototype Pollution Protection", function () {
       );
 
       assert.strictEqual(result.headers["Content-Type"], "application/json");
-      assert.strictEqual(result.headers.hasOwnProperty("prototype"), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result.headers, "prototype"), false);
     });
 
     it("should filter dangerous keys in deeply nested objects", function () {
@@ -133,7 +146,7 @@ describe("Prototype Pollution Protection", function () {
       assert.strictEqual(Object.prototype.polluted, undefined);
       assert.strictEqual(result.level1.level2.safe, "value");
       assert.strictEqual(
-        result.level1.level2.hasOwnProperty("__proto__"),
+        Object.prototype.hasOwnProperty.call(result.level1.level2, "__proto__"),
         false,
       );
     });
@@ -152,7 +165,7 @@ describe("Prototype Pollution Protection", function () {
       const result = utils.merge({}, malicious);
 
       assert.strictEqual(Object.prototype.polluted, undefined);
-      assert.strictEqual(result.hasOwnProperty("__proto__"), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result, "__proto__"), false);
     });
 
     it("should handle nested JSON.parse payloads safely", function () {
@@ -162,7 +175,91 @@ describe("Prototype Pollution Protection", function () {
       const result = utils.merge({}, malicious);
 
       assert.strictEqual(Object.prototype.polluted, undefined);
-      assert.strictEqual(result.headers.hasOwnProperty("constructor"), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result.headers, "constructor"), false);
+    });
+
+    // CVE-2026-44490: the accumulator used to be a plain `{}`, so every value
+    // produced by `merge` - config objects, header bags, `proxy` descriptors -
+    // inherited from `Object.prototype` and served polluted keys back to axios
+    // as if the caller had supplied them.
+    it("should return a result that does not inherit from Object.prototype", function () {
+      Object.prototype.polluted = "attacker";
+
+      var result = utils.merge({}, { safe: "value" });
+
+      assert.strictEqual(Object.getPrototypeOf(result), null);
+      assert.strictEqual(result.polluted, undefined);
+      assert.strictEqual(result.safe, "value");
+    });
+
+    // The merge target used to be read with `result[key]`, which resolved
+    // through the prototype chain: a polluted `Object.prototype.<key>` object
+    // became the merge target and leaked all of its properties into the result.
+    it("should not merge into a target inherited from Object.prototype", function () {
+      Object.prototype.headers = { "x-polluted": "yes" };
+
+      var result = utils.merge({}, { headers: { Accept: "application/json" } });
+
+      assert.strictEqual(result.headers.Accept, "application/json");
+      assert.strictEqual(result.headers["x-polluted"], undefined);
+    });
+
+    it("should not absorb polluted nested objects when the key is absent from inputs", function () {
+      Object.prototype.customNested = { evil: "yes" };
+
+      var result = utils.merge({}, { safe: "value" });
+
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result, "customNested"), false);
+      assert.strictEqual(result.customNested, undefined);
+      assert.strictEqual(result.safe, "value");
+    });
+
+    it("should create nested plain objects that do not inherit proxy credentials", function () {
+      Object.prototype.auth = "polluted";
+      Object.prototype.username = "polluted-user";
+      Object.prototype.password = "polluted-pass";
+
+      var result = utils.merge({}, {
+        proxy: {
+          host: "localhost",
+          nested: {
+            enabled: true
+          }
+        }
+      });
+
+      assert.strictEqual(Object.getPrototypeOf(result.proxy), null);
+      assert.strictEqual(Object.getPrototypeOf(result.proxy.nested), null);
+      assert.strictEqual(result.proxy.auth, undefined);
+      assert.strictEqual(result.proxy.username, undefined);
+      assert.strictEqual(result.proxy.password, undefined);
+      assert.strictEqual(result.proxy.nested.auth, undefined);
+    });
+
+    it("should not copy polluted inherited header buckets into nested headers", function () {
+      Object.prototype.common = { "x-polluted-common": "yes" };
+      Object.prototype.get = { "x-polluted-get": "yes" };
+
+      var result = utils.merge({}, {
+        headers: {
+          common: {
+            Accept: "application/json"
+          },
+          get: {
+            "x-own-get": "yes"
+          }
+        }
+      });
+
+      clearPollution();
+
+      assert.strictEqual(result.headers.common.Accept, "application/json");
+      assert.strictEqual(result.headers.get["x-own-get"], "yes");
+      assert.strictEqual(result.headers.common["x-polluted-common"], undefined);
+      assert.strictEqual(result.headers.get["x-polluted-get"], undefined);
+      assert.strictEqual(Object.getPrototypeOf(result.headers), null);
+      assert.strictEqual(Object.getPrototypeOf(result.headers.common), null);
+      assert.strictEqual(Object.getPrototypeOf(result.headers.get), null);
     });
   });
 
@@ -198,7 +295,7 @@ describe("Prototype Pollution Protection", function () {
 
       assert.strictEqual(Object.prototype.polluted, undefined);
       assert.strictEqual(result.headers["Content-Type"], "application/json");
-      assert.strictEqual(result.headers.hasOwnProperty("__proto__"), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result.headers, "__proto__"), false);
     });
 
     it("should filter dangerous keys in custom config properties", function () {
@@ -214,7 +311,90 @@ describe("Prototype Pollution Protection", function () {
 
       assert.strictEqual(Object.prototype.polluted, undefined);
       assert.strictEqual(result.customProp.safe, "value");
-      assert.strictEqual(result.customProp.hasOwnProperty("__proto__"), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result.customProp, "__proto__"), false);
+    });
+
+    it("should create nested plain config objects that do not inherit proxy credentials", function () {
+      Object.prototype.auth = "polluted";
+      Object.prototype.username = "polluted-user";
+      Object.prototype.password = "polluted-pass";
+
+      var result = mergeConfig({}, {
+        proxy: {
+          host: "localhost",
+          port: 4000
+        }
+      });
+
+      assert.strictEqual(Object.getPrototypeOf(result.proxy), null);
+      assert.strictEqual(result.proxy.auth, undefined);
+      assert.strictEqual(result.proxy.username, undefined);
+      assert.strictEqual(result.proxy.password, undefined);
+    });
+
+    it("should not merge polluted header buckets into the merged headers", function () {
+      Object.prototype.common = { "x-polluted-common": "yes" };
+      Object.prototype.get = { "x-polluted-get": "yes" };
+
+      var result = mergeConfig(defaults, { url: "/users" });
+
+      clearPollution();
+
+      assert.strictEqual(result.headers.common["x-polluted-common"], undefined);
+      assert.strictEqual(result.headers.get["x-polluted-get"], undefined);
+      assert.strictEqual(result.headers.common.Accept, defaults.headers.common.Accept);
+    });
+
+    // CVE-2026-44490: `Object.defineProperty` probes the whole prototype chain
+    // of its descriptor for `get` / `set`, so a polluted accessor turned the
+    // `{value: ...}` literal used for the `hasOwnProperty` slot into an invalid
+    // property descriptor and made every merge (i.e. every request) throw.
+    it("should not throw when Object.prototype get and set are polluted", function () {
+      var thrown = null;
+      var result = null;
+
+      Object.prototype.get = function () {};
+      Object.prototype.set = function () {};
+
+      try {
+        result = mergeConfig({}, {
+          url: "/users",
+          headers: {
+            common: {
+              Accept: "application/json"
+            }
+          }
+        });
+      } catch (error) {
+        thrown = error;
+      }
+
+      // Restore before mocha's own descriptor-using internals run again.
+      clearPollution();
+
+      assert.strictEqual(thrown, null, "mergeConfig threw: " + (thrown && thrown.message));
+      assert.strictEqual(result.url, "/users");
+      assert.strictEqual(result.headers.common.Accept, "application/json");
+    });
+
+    it("should not throw when Object.prototype.get is polluted with a non-function", function () {
+      var thrown = null;
+      var result = null;
+
+      Object.prototype.get = "attacker";
+
+      try {
+        result = mergeConfig({}, { url: "/x", method: "get" });
+      } catch (error) {
+        thrown = error;
+      }
+
+      clearPollution();
+
+      assert.strictEqual(thrown, null, "mergeConfig threw: " + (thrown && thrown.message));
+      assert.strictEqual(result.url, "/x");
+      assert.strictEqual(result.method, "get");
+      assert.strictEqual(typeof result.hasOwnProperty, "function");
     });
 
     it("should not inherit transport from Object.prototype", function () {
@@ -469,6 +649,282 @@ describe("Prototype Pollution Protection", function () {
 
       assert.strictEqual(used, false);
       assert.strictEqual(result instanceof PollutedFormData, false);
+    });
+  });
+
+  // CVE-2026-44490: a polluted `Object.prototype.get` / `.set` turns every
+  // `{value: x}` descriptor literal into an invalid property descriptor, so each
+  // `Object.defineProperty` site must use a descriptor that cannot inherit them.
+  describe("Object.defineProperty descriptor literals", function () {
+    it("should define AxiosError descriptors without inherited getter or setter keys", function () {
+      var axiosErrorPath = require.resolve("../../../lib/core/AxiosError");
+      var cached = require.cache[axiosErrorPath];
+      var thrown = null;
+      var reloaded = null;
+
+      Object.prototype.get = function () {};
+      Object.prototype.set = function () {};
+
+      delete require.cache[axiosErrorPath];
+      try {
+        reloaded = require("../../../lib/core/AxiosError");
+      } catch (error) {
+        thrown = error;
+      }
+      // Keep the module instance every other suite (and lib/) already holds.
+      require.cache[axiosErrorPath] = cached;
+
+      clearPollution();
+
+      assert.strictEqual(thrown, null, "AxiosError failed to load: " + (thrown && thrown.message));
+      assert.strictEqual(reloaded.ERR_BAD_OPTION_VALUE, "ERR_BAD_OPTION_VALUE");
+      assert.strictEqual(reloaded.prototype.isAxiosError, true);
+    });
+
+    it("should construct AxiosError when Object.prototype.get is polluted", function () {
+      var thrown = null;
+      var err = null;
+
+      Object.prototype.get = "attacker";
+
+      try {
+        err = new AxiosError("hello", "ECODE");
+      } catch (error) {
+        thrown = error;
+      }
+
+      clearPollution();
+
+      assert.strictEqual(thrown, null);
+      assert.strictEqual(err.message, "hello");
+      assert.strictEqual(err.code, "ECODE");
+      assert.strictEqual(err.isAxiosError, true);
+    });
+
+    it("should not throw in utils.extend when Object.prototype.get is polluted", function () {
+      var thrown = null;
+      var a = {};
+      var b = { x: 1, fn: function fn() {} };
+
+      Object.prototype.get = "attacker";
+
+      try {
+        utils.extend(a, b);
+      } catch (error) {
+        thrown = error;
+      }
+
+      clearPollution();
+
+      assert.strictEqual(thrown, null);
+      assert.strictEqual(a.x, 1);
+      assert.strictEqual(typeof a.fn, "function");
+    });
+
+    it("should not throw in utils.extend with thisArg when Object.prototype.get is polluted", function () {
+      var thrown = null;
+      var a = {};
+      var ctx = { tag: "ctx" };
+      var b = {
+        method: function method() {
+          return this.tag;
+        }
+      };
+
+      Object.prototype.get = "attacker";
+
+      try {
+        utils.extend(a, b, ctx);
+      } catch (error) {
+        thrown = error;
+      }
+
+      clearPollution();
+
+      assert.strictEqual(thrown, null);
+      assert.strictEqual(a.method(), "ctx");
+    });
+
+    it("should not throw in utils.inherits when Object.prototype.get is polluted", function () {
+      var thrown = null;
+
+      function Parent() {}
+      function Child() {}
+
+      Object.prototype.get = "attacker";
+
+      try {
+        utils.inherits(Child, Parent);
+      } catch (error) {
+        thrown = error;
+      }
+
+      clearPollution();
+
+      assert.strictEqual(thrown, null);
+      assert.strictEqual(Child.prototype.constructor, Child);
+      assert.strictEqual(Object.getPrototypeOf(Child.prototype), Parent.prototype);
+    });
+
+    it("should also be shielded against a polluted Object.prototype.set", function () {
+      var thrown = null;
+      var result = null;
+
+      Object.prototype.set = "attacker";
+
+      try {
+        result = mergeConfig({}, { url: "/x" });
+      } catch (error) {
+        thrown = error;
+      }
+
+      clearPollution();
+
+      assert.strictEqual(thrown, null, "mergeConfig threw: " + (thrown && thrown.message));
+      assert.strictEqual(result.url, "/x");
+    });
+  });
+
+  describe("dispatchRequest header flattening", function () {
+    function stubAdapter(store) {
+      return function adapter(config) {
+        store.headers = config.headers;
+
+        return Promise.resolve({
+          data: null,
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          config: config
+        });
+      };
+    }
+
+    // CVE-2026-44490: the `common` / per-method header buckets used to be read
+    // through the prototype chain, so a polluted `Object.prototype.common` (or
+    // `.get`, `.post`, ...) injected headers into every outgoing request.
+    it("should not pick up header buckets inherited from Object.prototype", function (done) {
+      var store = {};
+      var promise = null;
+      var thrown = null;
+
+      var config = {
+        method: "get",
+        url: "/users",
+        headers: { "x-request": "request" },
+        transformRequest: [],
+        transformResponse: [],
+        adapter: stubAdapter(store)
+      };
+
+      Object.prototype.common = { "x-polluted-common": "yes" };
+      Object.prototype.get = { "x-polluted-get": "yes" };
+
+      try {
+        promise = dispatchRequest(config);
+      } catch (error) {
+        thrown = error;
+      }
+
+      // Restore synchronously: the adapter is invoked from inside
+      // `dispatchRequest`, so everything under test has already run, and a
+      // polluted prototype must never outlive it into mocha's own internals.
+      clearPollution();
+
+      if (thrown) {
+        done(thrown);
+        return;
+      }
+
+      promise.then(function () {
+        assert.strictEqual(store.headers["x-request"], "request");
+        assert.strictEqual(store.headers["x-polluted-common"], undefined);
+        assert.strictEqual(store.headers["x-polluted-get"], undefined);
+        done();
+      }).catch(done);
+    });
+
+    it("should not inject polluted common/method headers into a request sent through axios", function (done) {
+      var store = {};
+      var promise = null;
+      var thrown = null;
+
+      var instance = axios.create({
+        adapter: stubAdapter(store),
+        headers: {
+          common: {
+            "x-own-common": "default"
+          },
+          post: {
+            "x-own-post": "method"
+          }
+        }
+      });
+
+      Object.prototype.common = { "x-polluted-common": "yes" };
+      Object.prototype.post = { "x-polluted-post": "yes" };
+
+      try {
+        promise = instance.post("/users", "body", {
+          headers: { "x-request": "request" }
+        });
+      } catch (error) {
+        thrown = error;
+      }
+
+      clearPollution();
+
+      if (thrown) {
+        done(thrown);
+        return;
+      }
+
+      promise.then(function () {
+        assert.strictEqual(store.headers["x-polluted-common"], undefined);
+        assert.strictEqual(store.headers["x-polluted-post"], undefined);
+        assert.strictEqual(store.headers["x-own-common"], "default");
+        assert.strictEqual(store.headers["x-own-post"], "method");
+        assert.strictEqual(store.headers["x-request"], "request");
+        done();
+      }).catch(done);
+    });
+
+    // CVE-2026-44490 crash DoS: with `Object.prototype.get` / `.set` polluted
+    // every request used to throw a synchronous TypeError instead of being sent.
+    it("should prepare request headers without descriptor errors when get and set are polluted", function (done) {
+      var store = {};
+      var promise = null;
+      var thrown = null;
+
+      Object.prototype.get = function () {};
+      Object.prototype.set = function () {};
+
+      try {
+        var instance = axios.create({
+          adapter: stubAdapter(store),
+          headers: {
+            common: {
+              Accept: "application/json"
+            }
+          }
+        });
+
+        promise = instance.get("/users");
+      } catch (error) {
+        thrown = error;
+      }
+
+      clearPollution();
+
+      if (thrown) {
+        done(new Error("polluted get/set broke request preparation: " + thrown.message));
+        return;
+      }
+
+      promise.then(function () {
+        assert.strictEqual(store.headers.Accept, "application/json");
+        done();
+      }).catch(done);
     });
   });
 });
