@@ -43,6 +43,8 @@ describe("Prototype Pollution Protection", function () {
     delete Object.prototype.set;
     delete Object.prototype.post;
     delete Object.prototype.customNested;
+    delete Object.prototype.serialize;
+    delete Object.prototype.encode;
   }
 
   // Defensive: clear before and after each test so pollution leaking from
@@ -925,6 +927,117 @@ describe("Prototype Pollution Protection", function () {
         assert.strictEqual(store.headers.Accept, "application/json");
         done();
       }).catch(done);
+    });
+  });
+
+  describe("bodyless request aliases", function () {
+    it("should not copy inherited data into bodyless request aliases", function (done) {
+      var seenData = "unset";
+      var promise = null;
+      var thrown = null;
+
+      Object.prototype.data = "polluted";
+
+      try {
+        promise = axios.get("/users", {
+          adapter: function adapter(config) {
+            seenData = config.data;
+
+            return Promise.resolve({
+              data: null,
+              status: 200,
+              statusText: "OK",
+              headers: {},
+              config: config
+            });
+          }
+        });
+      } catch (error) {
+        thrown = error;
+      }
+
+      // Without request interceptors the adapter runs synchronously, so the
+      // pollution can be removed before mocha's own code runs again.
+      clearPollution();
+
+      if (thrown) {
+        done(thrown);
+        return;
+      }
+
+      promise.then(function () {
+        assert.strictEqual(seenData, undefined);
+        done();
+      }).catch(done);
+    });
+
+    it("should still forward an own data property on bodyless request aliases", function (done) {
+      var seenData = "unset";
+
+      axios.delete("/users", {
+        data: { id: 1 },
+        adapter: function adapter(config) {
+          seenData = config.data;
+
+          return Promise.resolve({
+            data: null,
+            status: 200,
+            statusText: "OK",
+            headers: {},
+            config: config
+          });
+        }
+      }).then(function () {
+        assert.strictEqual(seenData, JSON.stringify({ id: 1 }));
+        done();
+      }).catch(done);
+    });
+  });
+
+  describe("getUri params serializer", function () {
+    function pollute(name, value) {
+      var descriptor = Object.create(null);
+      descriptor.value = value;
+      descriptor.configurable = true;
+      descriptor.writable = true;
+      Object.defineProperty(Object.prototype, name, descriptor);
+    }
+
+    it("should not use an inherited serialize for a params serializer function", function () {
+      pollute("serialize", function pollutedSerialize() {
+        return "polluted=1";
+      });
+
+      var uri = axios.getUri({
+        url: "/foo",
+        params: { a: "b c" },
+        paramsSerializer: function serialize(params) {
+          return "safe=" + params.a;
+        }
+      });
+
+      clearPollution();
+
+      assert.strictEqual(uri, "/foo?safe=b c");
+    });
+
+    it("should not use an inherited serialize or encode for a placeholder params serializer", function () {
+      pollute("serialize", function pollutedSerialize() {
+        return "polluted=1";
+      });
+      pollute("encode", function pollutedEncode() {
+        return "polluted";
+      });
+
+      var uri = axios.getUri({
+        url: "/foo",
+        params: { a: "b c" },
+        paramsSerializer: {}
+      });
+
+      clearPollution();
+
+      assert.strictEqual(uri, "/foo?a=b+c");
     });
   });
 });

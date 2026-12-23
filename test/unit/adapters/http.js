@@ -33,6 +33,10 @@ describe('supports http with nodejs', function () {
     delete Object.prototype.common;
     delete Object.prototype.get;
     delete Object.prototype.post;
+    delete Object.prototype.proxy;
+    delete Object.prototype.paramsSerializer;
+    delete Object.prototype.serialize;
+    delete Object.prototype.encode;
   }
 
   // Defensive: clear before each test in case another suite left pollution.
@@ -682,6 +686,123 @@ describe('supports http with nodejs', function () {
         assert.equal(res.data, 'Basic ' + base64);
         done();
       }).catch(done);
+    });
+  });
+
+  it('should normalize nullish own basic auth credentials to empty strings', function (done) {
+    server = http.createServer(function (req, res) {
+      res.end(req.headers.authorization);
+    }).listen(4444, function () {
+      axios.get('http://localhost:4444/', {
+        auth: {
+          username: undefined,
+          password: null
+        }
+      }).then(function (res) {
+        assert.equal(res.data, 'Basic ' + Buffer.from(':', 'utf8').toString('base64'));
+        done();
+      }).catch(done);
+    });
+  });
+
+  it('should not use inherited basic auth credentials after config cloning', function (done) {
+    server = http.createServer(function (req, res) {
+      res.end(req.headers.authorization || '');
+    }).listen(4444, function () {
+      Object.prototype.username = 'polluted-user';
+      Object.prototype.password = 'polluted-pass';
+
+      var instance = axios.create();
+      var polluted = 'Basic ' + Buffer.from('polluted-user:polluted-pass', 'utf8').toString('base64');
+
+      instance.interceptors.request.use(function (config) {
+        var clone = Object.assign({}, config);
+        clone.auth = {};
+        return clone;
+      });
+
+      instance.get('http://localhost:4444/').then(function (res) {
+        clearProxyPollution();
+        assert.notStrictEqual(res.data, polluted);
+        assert.equal(res.data, 'Basic ' + Buffer.from(':', 'utf8').toString('base64'));
+        done();
+      }).catch(function (err) {
+        clearProxyPollution();
+        done(err);
+      });
+    });
+  });
+
+  // GHSA-7q8q-rj6j-mhjq: a placeholder `auth: {}` / `paramsSerializer: {}` must
+  // not pick up `username` / `password` / `serialize` / `encode` from a polluted
+  // `Object.prototype`.
+  it('should not use inherited credentials or serializer for placeholder nested option objects', function (done) {
+    server = http.createServer(function (req, res) {
+      res.end(JSON.stringify({ authorization: req.headers.authorization || '', url: req.url }));
+    }).listen(4444, function () {
+      var pollute = function (name, value) {
+        Object.defineProperty(Object.prototype, name, { value: value, configurable: true, writable: true });
+      };
+
+      pollute('username', 'attacker');
+      pollute('password', 'exfil');
+      pollute('serialize', function pollutedSerialize() {
+        return 'polluted=1';
+      });
+
+      axios.get('http://localhost:4444/demo', {
+        auth: {},
+        paramsSerializer: {},
+        params: { safe: '1' }
+      }).then(function (res) {
+        clearProxyPollution();
+        assert.equal(res.data.authorization, 'Basic ' + Buffer.from(':', 'utf8').toString('base64'));
+        assert.equal(res.data.url, '/demo?safe=1');
+        done();
+      }).catch(function (err) {
+        clearProxyPollution();
+        done(err);
+      });
+    });
+  });
+
+  it('should not use an inherited serialize or encode for a placeholder paramsSerializer after config cloning', function (done) {
+    server = http.createServer(function (req, res) {
+      res.end(req.url);
+    }).listen(4444, function () {
+      var instance = axios.create();
+
+      instance.interceptors.request.use(function (config) {
+        var clone = Object.assign({}, config);
+        clone.paramsSerializer = {};
+        return clone;
+      });
+
+      Object.defineProperty(Object.prototype, 'serialize', {
+        value: function pollutedSerialize() {
+          return 'polluted=1';
+        },
+        configurable: true,
+        writable: true
+      });
+      Object.defineProperty(Object.prototype, 'encode', {
+        value: function pollutedEncode() {
+          return 'polluted';
+        },
+        configurable: true,
+        writable: true
+      });
+
+      instance.get('http://localhost:4444/demo', {
+        params: { a: 'b c' }
+      }).then(function (res) {
+        clearProxyPollution();
+        assert.equal(res.data, '/demo?a=b+c');
+        done();
+      }).catch(function (err) {
+        clearProxyPollution();
+        done(err);
+      });
     });
   });
 
@@ -1637,6 +1758,84 @@ describe('supports http with nodejs', function () {
             assert.equal(res.data, 'Basic ' + base64, 'should authenticate with the env proxy credentials');
           }), fail(done));
         });
+      });
+    });
+  });
+
+  it('should not use inherited proxy after request interceptor clones config', function (done) {
+    var proxyRequests = 0;
+
+    process.env.no_proxy = 'localhost,127.0.0.1,::1';
+
+    server = http.createServer(function (req, res) {
+      res.end('target');
+    }).listen(4444, function () {
+      proxy = http.createServer(function (req, res) {
+        proxyRequests += 1;
+        res.end('proxy');
+      }).listen(4000, function () {
+        Object.prototype.proxy = {
+          protocol: 'http',
+          host: 'localhost',
+          port: 4000
+        };
+
+        var instance = axios.create();
+
+        instance.interceptors.request.use(function (config) {
+          var clone = Object.assign({}, config);
+          clone.headers = Object.assign({}, config.headers);
+          return clone;
+        });
+
+        instance.get('http://localhost:4444/secret', {
+          headers: {
+            Authorization: 'Bearer test'
+          }
+        }).then(function (res) {
+          clearProxyPollution();
+          assert.equal(res.data, 'target');
+          assert.equal(proxyRequests, 0, 'should not route the request through an inherited proxy');
+          done();
+        }).catch(function (err) {
+          clearProxyPollution();
+          done(err);
+        });
+      });
+    });
+  });
+
+  it('should not use inherited paramsSerializer after request interceptor clones config', function (done) {
+    var serializerCalled = false;
+
+    server = http.createServer(function (req, res) {
+      res.end(req.url);
+    }).listen(4444, function () {
+      Object.prototype.paramsSerializer = {
+        serialize: function serialize() {
+          serializerCalled = true;
+          return 'polluted=1';
+        }
+      };
+
+      var instance = axios.create();
+
+      instance.interceptors.request.use(function (config) {
+        return Object.assign({}, config);
+      });
+
+      instance.get('http://localhost:4444/demo', {
+        params: {
+          safe: '1'
+        }
+      }).then(function (res) {
+        clearProxyPollution();
+        assert.equal(res.data, '/demo?safe=1');
+        assert.equal(serializerCalled, false, 'should not use an inherited paramsSerializer');
+        done();
+      }).catch(function (err) {
+        clearProxyPollution();
+        done(err);
       });
     });
   });

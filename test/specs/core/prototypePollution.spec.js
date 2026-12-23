@@ -10,7 +10,30 @@ describe('Prototype Pollution Protection', function() {
     delete Object.prototype.xsrfHeaderName;
     delete Object.prototype.xsrfCookieName;
     delete Object.prototype.withXSRFToken;
+    delete Object.prototype.paramsSerializer;
+    delete Object.prototype.serialize;
+    delete Object.prototype.encode;
   });
+
+  function pollute(name, value) {
+    var descriptor = Object.create(null);
+    descriptor.value = value;
+    descriptor.configurable = true;
+    descriptor.writable = true;
+    Object.defineProperty(Object.prototype, name, descriptor);
+  }
+
+  function cloneConfig(config) {
+    var clone = {};
+
+    for (var key in config) {
+      if (Object.prototype.hasOwnProperty.call(config, key)) {
+        clone[key] = config[key];
+      }
+    }
+
+    return clone;
+  }
 
   // GHSA-q8qp-cvcw-x6jj: the browser adapter reads the same fields as the
   // http adapter; an inherited value must never reach the XMLHttpRequest.
@@ -46,6 +69,57 @@ describe('Prototype Pollution Protection', function() {
         var request = jasmine.Ajax.requests.mostRecent();
 
         expect(request.requestHeaders['Authorization']).toEqual('Basic ' + btoa(':'));
+        done();
+      }, 100);
+    });
+
+    it('should not use a paramsSerializer inherited from Object.prototype after config cloning', function(done) {
+      var serializerCalled = false;
+
+      pollute('paramsSerializer', {
+        serialize: function pollutedSerializer() {
+          serializerCalled = true;
+          return 'polluted=1';
+        }
+      });
+
+      var instance = axios.create();
+
+      instance.interceptors.request.use(cloneConfig);
+
+      instance.get('/foo', {params: {safe: '1'}});
+
+      setTimeout(function() {
+        var request = jasmine.Ajax.requests.mostRecent();
+
+        expect(serializerCalled).toBe(false);
+        expect(request.url).toEqual('/foo?safe=1');
+        done();
+      }, 100);
+    });
+
+    it('should not use serialize or encode inherited from Object.prototype for a placeholder paramsSerializer', function(done) {
+      pollute('serialize', function pollutedSerialize() {
+        return 'polluted=1';
+      });
+      pollute('encode', function pollutedEncode() {
+        return 'polluted';
+      });
+
+      var instance = axios.create();
+
+      instance.interceptors.request.use(function(config) {
+        var clone = cloneConfig(config);
+        clone.paramsSerializer = {};
+        return clone;
+      });
+
+      instance.get('/foo', {params: {a: 'b c'}});
+
+      setTimeout(function() {
+        var request = jasmine.Ajax.requests.mostRecent();
+
+        expect(request.url).toEqual('/foo?a=b+c');
         done();
       }, 100);
     });
